@@ -932,11 +932,18 @@ function masterRendition(variant, body) {
   if (renditions.length === 0) {
     return null;
   }
-  const rank = (item) =>
-    (item.avc ? 0 : 2) + (item.height > 0 && item.height <= 1080 ? 0 : 1);
-  renditions.sort((a, b) => rank(a) - rank(b) || b.height - a.height);
-  const chosen = renditions[0];
-  return mediaVariant(chosen.url, chosen.height || variant.quality, variant.durationMs);
+  renditions.sort((a, b) => b.height - a.height);
+  const seen = new Set();
+  return renditions
+    .filter((item) => {
+      const quality = item.height || variant.quality;
+      if (seen.has(quality)) return false;
+      seen.add(quality);
+      return true;
+    })
+    .map((item) =>
+      mediaVariant(item.url, item.height || variant.quality, variant.durationMs),
+    );
 }
 
 function hostOf(url) {
@@ -1050,7 +1057,7 @@ function inlinePlaylistMedia(media) {
 
 function resolveMedia(task) {
   const vurlId = vurlIdOf(task);
-  const cached = cacheRead("media12:" + vurlId);
+  const cached = cacheRead("media13:" + vurlId);
   if (isRecord(cached) && typeof cached.url === "string" && cached.url !== "") {
     return cached;
   }
@@ -1108,9 +1115,11 @@ function resolveMedia(task) {
     if (body === null) {
       continue;
     }
-    const rendition = masterRendition(variants[index], body);
-    if (rendition !== null && fetchPlaylist(rendition.url) !== null) {
-      variants.splice(index, 0, rendition);
+    const renditions = masterRendition(variants[index], body);
+    if (renditions !== null && renditions.length > 0) {
+      const known = new Set(variants.map((item) => item.quality));
+      const extra = renditions.filter((item) => !known.has(item.quality));
+      variants.splice(index + 1, 0, ...extra);
     }
     if (index > 0) {
       const [verified] = variants.splice(index, 1);
@@ -1123,7 +1132,7 @@ function resolveMedia(task) {
 
 
 
-  cacheWrite("media12:" + vurlId, media, 5 * minuteMs);
+  cacheWrite("media13:" + vurlId, media, 5 * minuteMs);
   return media;
 }
 
