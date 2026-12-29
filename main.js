@@ -903,10 +903,11 @@ function resolveRelativeUrl(base, uri) {
 }
 
 function masterRendition(variant, body) {
-  // If the entry URL is a master playlist, hand the player a concrete
-  // rendition instead of letting it pick one: prefer AVC at or below
-  // 1080p, since HEVC/4K renditions are a common cause of a generic
-  // player error with no further detail.
+  // If the entry URL is a master playlist, expand every rendition
+  // (including 2160/4K) as a switchable variant so the quality menu
+  // offers the real档位 instead of letting the player pick from the
+  // master. Within the same height prefer AVC over HEVC (wider decoder
+  // support), then the higher BANDWIDTH.
   if (!body.includes("#EXT-X-STREAM-INF")) {
     return null;
   }
@@ -923,16 +924,22 @@ function masterRendition(variant, body) {
     }
     const resolution = /RESOLUTION=\d+x(\d+)/i.exec(line);
     const codecs = /CODECS="([^"]+)"/i.exec(line);
+    const bandwidth = /(?:^|[:,])BANDWIDTH=(\d+)/i.exec(line);
     renditions.push({
       url: resolveRelativeUrl(variant.url, uri),
       height: resolution ? parseInteger(resolution[1]) : variant.quality,
       avc: codecs ? /avc1/i.test(codecs[1]) : false,
+      bandwidth: bandwidth ? parseInteger(bandwidth[1]) : 0,
     });
   }
   if (renditions.length === 0) {
     return null;
   }
-  renditions.sort((a, b) => b.height - a.height);
+  renditions.sort((a, b) => {
+    if (b.height !== a.height) return b.height - a.height;
+    if (a.avc !== b.avc) return a.avc ? -1 : 1;
+    return b.bandwidth - a.bandwidth;
+  });
   const seen = new Set();
   return renditions
     .filter((item) => {
@@ -1109,7 +1116,7 @@ function resolveMedia(task) {
     return rankA === 0 ? b.quality - a.quality : a.quality - b.quality;
   });
   // Prefer a variant whose playlist actually loads with the App UA, and
-  // unwrap master playlists to a concrete AVC rendition.
+  // expand master playlists into concrete per-quality renditions.
   for (let index = 0; index < Math.min(variants.length, 4); index++) {
     const body = fetchPlaylist(variants[index].url);
     if (body === null) {
@@ -1117,8 +1124,19 @@ function resolveMedia(task) {
     }
     const renditions = masterRendition(variants[index], body);
     if (renditions !== null && renditions.length > 0) {
-      const known = new Set(variants.map((item) => item.quality));
-      const extra = renditions.filter((item) => !known.has(item.quality));
+      // A concrete rendition replaces the same-quality entry (whose URL
+      // is a master playlist the player would re-pick from, so e.g. the
+      // 2160 menu item might not actually play 2160); renditions with no
+      // same-quality entry are inserted after the verified variant.
+      const extra = [];
+      for (const rendition of renditions) {
+        const pos = variants.findIndex((item) => item.quality === rendition.quality);
+        if (pos >= 0) {
+          variants[pos] = rendition;
+        } else {
+          extra.push(rendition);
+        }
+      }
       variants.splice(index + 1, 0, ...extra);
     }
     if (index > 0) {
