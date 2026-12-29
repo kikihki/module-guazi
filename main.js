@@ -11,10 +11,11 @@
 // it must be the App UA with no Referer, otherwise it 302s to a dead page.
 
 const siteBaseUrl = "https://gz.app";
+// HTTPS only: API requests carry the device token, so no plaintext
+// http:// fallback host may ever be tried.
 const apiHosts = [
   "https://api.bp7kprw.com/Pc",
   "https://sdapi.cfxyr5z.com/Pc",
-  "http://sdapi.cfxyr5z.com/Pc",
   "https://api.yamkxn4.com/Pc",
 ];
 const appVersion = "1.0.5.0";
@@ -25,6 +26,12 @@ const mediaScheme = "guazi://";
 const numericIdPattern = /^[0-9]{1,32}$/;
 const deviceUidPattern = /^[0-9a-f]{16}$/i;
 const minuteMs = 60 * 1000;
+// Versioned cache keys: the pre-v2 "auth"/"apiHost" entries are never
+// read again (a v1 apiHost may be the removed plaintext http host, and
+// its token was sent over that host).
+const authCacheKey = "auth:v2";
+const apiHostCacheKey = "apiHost:v2";
+const apiHostTtlMs = 12 * 60 * minuteMs;
 const pageSize = 20;
 const rankingBoards = { "guazi-hot": "home" };
 
@@ -73,6 +80,29 @@ function runeCount(text) {
 function parseInteger(text) {
   const value = parseInt(String(text || "").replace(/[^0-9-]/g, ""), 10);
   return Number.isNaN(value) ? 0 : value;
+}
+
+// Quality labels -> vertical resolution. "4K" is 2160 (not 4),
+// "3840x2160" is its height 2160 (not 38402160), and a plain number
+// only counts inside a sane range, so stray digits in a name field
+// (episode numbers, years concatenated with other digits) yield 0.
+function parseQuality(text) {
+  const value = String(text || "").trim();
+  const inRange = (height) => (height >= 144 && height <= 4320 ? height : 0);
+  const dimensions = /(\d{3,5})\s*[x×*]\s*(\d{3,5})/i.exec(value);
+  if (dimensions) {
+    return inRange(parseInt(dimensions[2], 10));
+  }
+  const kLabel = /(?:^|[^0-9])([248])\s*K(?:[^0-9A-Za-z]|$)/i.exec(value);
+  if (kLabel) {
+    return { "2": 1440, "4": 2160, "8": 4320 }[kLabel[1]];
+  }
+  const pLabel = /(\d{3,4})\s*P(?:[^0-9A-Za-z]|$)/i.exec(value);
+  if (pLabel) {
+    return inRange(parseInt(pLabel[1], 10));
+  }
+  const plain = /\d+/.exec(value);
+  return plain ? inRange(parseInt(plain[0], 10)) : 0;
 }
 
 function cacheRead(key) {
@@ -173,7 +203,44 @@ function releaseStatusOf(remark) {
   return "unknown";
 }
 
-function dramaFromItem(item, categoryName) {
+// Fill fields the fresh payload lacks from the previously cached drama,
+// so a sparse list item never erases richer detail data (cover, intro,
+// score, ...) already cached under "drama:<id>".
+function mergeCachedDrama(drama, cached) {
+  if (!isRecord(cached)) {
+    return drama;
+  }
+  if (drama.title === drama.sourceId && cached.title && cached.title !== drama.sourceId) {
+    drama.title = cached.title;
+    drama.name = cached.title;
+  }
+  for (const key of [
+    "cover", "coverUrl", "desc", "intro", "remark", "badge", "score",
+    "views", "heat", "onlineDate", "year", "area", "actor", "director",
+    "totalEpisode", "episodeCount",
+  ]) {
+    if (!drama[key] && cached[key]) {
+      drama[key] = cached[key];
+    }
+  }
+  if (drama.categoryName === "瓜子影视" &&
+      cached.categoryName && cached.categoryName !== "瓜子影视") {
+    drama.categoryName = cached.categoryName;
+  }
+  if (drama.releaseStatus === "unknown" &&
+      cached.releaseStatus && cached.releaseStatus !== "unknown") {
+    drama.releaseStatus = cached.releaseStatus;
+  }
+  if ((!drama.tags || drama.tags.length === 0) && Array.isArray(cached.tags)) {
+    drama.tags = cached.tags;
+  }
+  if (!drama.badge && drama.remark) {
+    drama.badge = drama.remark;
+  }
+  return drama;
+}
+
+function dramaFromItem(item, categoryName, options) {
   if (!isRecord(item)) {
     return null;
   }
@@ -232,7 +299,14 @@ function dramaFromItem(item, categoryName) {
     actor: mapString(item, "vod_actor", "actor"),
     director: firstNonEmpty(mapString(item, "vod_director", "vod_directed", "director")),
   };
-  cacheWrite("drama:" + sourceId, drama, 30 * minuteMs);
+  // Callers that merge and write the cache themselves (detail fetch)
+  // pass { cache: false }; everyone else merges the old cached drama
+  // in first, so this write cannot clobber detail data with a sparse
+  // list item.
+  if (!options || options.cache !== false) {
+    mergeCachedDrama(drama, cacheRead("drama:" + sourceId));
+    cacheWrite("drama:" + sourceId, drama, 30 * minuteMs);
+  }
   return drama;
 }
 
@@ -252,7 +326,7 @@ function dramasFromList(list, categoryName) {
 // ---------- API client (device sign-in + multi-host POST) ----------
 
 function orderedHosts() {
-  const preferred = cacheRead("apiHost");
+  const preferred = cacheRead(apiHostCacheKey);
   if (typeof preferred === "string" && apiHosts.includes(preferred)) {
     return [preferred].concat(apiHosts.filter((base) => base !== preferred));
   }
@@ -329,7 +403,14 @@ function postRaw(path, body, token) {
       lastError = new Error("瓜子影视接口返回异常（HTTP " + status + "）");
       continue;
     }
-    cacheWrite("apiHost", base, 0);
+    // Only a business success (HTTP 2xx + code 200) earns preferred-host
+    // status, and only for a bounded TTL. A parseable 4xx or business
+    // error (expired token, unregistered device, ...) is still returned
+    // to the caller exactly as before, but must not pin this host as
+    // preferred forever.
+    if (status >= 200 && status < 300 && resultCode(result) === 200) {
+      cacheWrite(apiHostCacheKey, base, apiHostTtlMs);
+    }
     return result;
   }
   throw new Error(
@@ -355,7 +436,7 @@ function newDeviceUid() {
 }
 
 function readAuth() {
-  const auth = cacheRead("auth");
+  const auth = cacheRead(authCacheKey);
   return isRecord(auth) ? auth : {};
 }
 
@@ -372,7 +453,7 @@ function loginOnce(force, oldToken) {
     : newDeviceUid();
   // Persist the uid before registering, so an interrupted sign-up reuses
   // the same device id instead of registering a fresh one every time.
-  cacheWrite("auth", { uid, token: "", app_user_id: String(cached.app_user_id || "") }, 0);
+  cacheWrite(authCacheKey, { uid, token: "", app_user_id: String(cached.app_user_id || "") }, 0);
   const body = { phone_type: phoneType, uid };
   let result = postRaw("/Authentication/Device/signIn", body, "");
   let data = isRecord(result.data) ? result.data : {};
@@ -399,7 +480,7 @@ function loginOnce(force, oldToken) {
     token: String(data.token),
     app_user_id: firstNonEmpty(mapString(data, "app_user_id")),
   };
-  cacheWrite("auth", auth, 0);
+  cacheWrite(authCacheKey, auth, 0);
   return auth;
 }
 
@@ -729,9 +810,14 @@ function fetchVodInfo(sourceId) {
   const result = call("/Resource/GetVodInfo", { vod_id: sourceId });
   const data = isRecord(result.data) ? result.data : {};
   const info = isRecord(data.vodInfo) ? data.vodInfo : data;
+  // Read the old cached drama before constructing, and keep the
+  // constructor from writing the cache: merge once below, then write
+  // once, so neither side clobbers the other's richer fields.
+  const cached = cacheRead("drama:" + sourceId);
   const drama = dramaFromItem(
     Object.assign({}, info, { vod_id: firstNonEmpty(mapString(info, "vod_id"), sourceId) }),
-    ""
+    "",
+    { cache: false }
   );
   if (drama === null || drama.title === sourceId && !isRecord(data.vodInfo)) {
     throw new Error("瓜子影视未返回所请求的影视详情");
@@ -742,17 +828,7 @@ function fetchVodInfo(sourceId) {
     drama.cover = detailCover;
     drama.coverUrl = detailCover;
   }
-  const cached = cacheRead("drama:" + sourceId);
-  if (isRecord(cached)) {
-    for (const key of ["cover", "coverUrl", "desc", "intro", "score", "views", "heat", "onlineDate", "categoryName"]) {
-      if (!drama[key] && cached[key]) {
-        drama[key] = cached[key];
-      }
-    }
-    if ((!drama.tags || drama.tags.length === 0) && Array.isArray(cached.tags)) {
-      drama.tags = cached.tags;
-    }
-  }
+  mergeCachedDrama(drama, cached);
   cacheWrite("drama:" + sourceId, drama, 30 * minuteMs);
   return drama;
 }
@@ -927,7 +1003,7 @@ function masterRendition(variant, body) {
     const bandwidth = /(?:^|[:,])BANDWIDTH=(\d+)/i.exec(line);
     renditions.push({
       url: resolveRelativeUrl(variant.url, uri),
-      height: resolution ? parseInteger(resolution[1]) : variant.quality,
+      height: resolution ? (parseQuality(resolution[1]) || variant.quality) : variant.quality,
       avc: codecs ? /avc1/i.test(codecs[1]) : false,
       bandwidth: bandwidth ? parseInteger(bandwidth[1]) : 0,
     });
@@ -1091,7 +1167,7 @@ function resolveMedia(task) {
     if (!isRecord(entry)) {
       continue;
     }
-    const quality = parseInteger(mapString(entry, "resolution", "quality", "name"));
+    const quality = parseQuality(mapString(entry, "resolution", "quality", "name"));
     const duration = Number(mapString(entry, "duration"));
     const durationMs = Number.isFinite(duration) && duration > 0 ? Math.trunc(duration * 1000) : 0;
     const entryUrl = mapString(entry, "url", "m3u8", "play_url");
@@ -1247,15 +1323,18 @@ function rankingPage(boardId, page) {
 // ---------- cover / metadata / stubs for the rest of the interface ----------
 
 function coverAddress(drama, id) {
+  // Every exit goes through fixPic: covers handed in by the host or
+  // read from an older cache may still carry a dead image host or a
+  // plaintext http:// URL that dramaFromItem would have repaired.
   if (isRecord(drama) && firstNonEmpty(drama.cover, drama.coverUrl) !== "") {
-    return firstNonEmpty(drama.cover, drama.coverUrl);
+    return fixPic(firstNonEmpty(drama.cover, drama.coverUrl));
   }
   const sourceId = sourceIdOf(firstNonEmpty(id, isRecord(drama) ? drama.sourceId : ""));
   const cached = cacheRead("drama:" + sourceId);
   if (isRecord(cached) && firstNonEmpty(cached.cover, cached.coverUrl) !== "") {
-    return firstNonEmpty(cached.cover, cached.coverUrl);
+    return fixPic(firstNonEmpty(cached.cover, cached.coverUrl));
   }
-  return fetchVodInfo(sourceId).cover || "";
+  return fixPic(fetchVodInfo(sourceId).cover || "");
 }
 
 function needsExtraMetadata(drama) {
@@ -1314,7 +1393,7 @@ function restoreCatalogState(raw) {
   if (isRecord(raw) && deviceUidPattern.test(String(raw.uid || ""))) {
     const auth = readAuth();
     if (!auth.uid) {
-      cacheWrite("auth", { uid: String(raw.uid).toLowerCase(), token: "", app_user_id: "" }, 0);
+      cacheWrite(authCacheKey, { uid: String(raw.uid).toLowerCase(), token: "", app_user_id: "" }, 0);
     }
   }
   return null;
